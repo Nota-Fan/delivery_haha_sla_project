@@ -5,7 +5,7 @@ CREATE TABLE haha_areas(
       buffer_minutes INT DEFAULT 10  NOT NULL,
       traffic_coefficient NUMERIC(3,2) DEFAULT 1.00,
       event_diffs NUMERIC (3,2) DEFAULT 1.00,
-      n_couriers_in_area DEFAULT 0
+      n_couriers_in_area INT DEFAULT 0
 );
 CREATE TABLE haha_couriers( 
     id SERIAL PRIMARY KEY,
@@ -94,9 +94,16 @@ CREATE OR REPLACE FUNCTION fn_haha_calculate_sla_deadline()
 RETURNS TRIGGER AS $$
 Declare
    vid_transporta VARCHAR(50);
-   v_minutes_per_km NUMERIC;
-   result_delivery_time NUMERIC;
+   v_minutes_per_km INT; 
+   result_delivery_time INT;
+   v_buffer INT;
+   v_traffic NUMERIC(3,2);
+   v_number_of_couriers INT;
+   v_deficit_couriers NUMERIC(3,2) DEFAULT 1.00;
 BEGIN
+  SELECT buffer_minutes, traffic_coefficient, n_couriers_in_area INTO v_buffer, v_traffic, v_number_of_couriers
+  FROM haha_areas
+  WHERE id = New.area;
   IF NEW.courier_id IS NOT NULL THEN
      SELECT transport_type into vid_transporta
      FROM haha_couriers
@@ -120,19 +127,28 @@ BEGIN
    ELSE
    v_minutes_per_km=10;
 END IF;
-result_delievery_time:=NEW.distance*v_minutes_per_km;
-IF result_delievery_time<20 THEN
-   result_delievery_time:=20;
+IF v_number_of_couriers<5 THEN
+ v_deficit_couriers:= 1.25;
 END IF;
-  NEW.planned_to:= NEW.planned_from + (result_delievery_time || ' minutes')::INTERVAL;
+IF v_number_of_couriers>=5 and v_number_of_couriers<=10 THEN
+ v_deficit_couriers:= 1.10;
+END IF;
+result_delivery_time:=ROUND(NEW.distance*v_minutes_per_km*v_deficit_couriers*v_traffic);
+IF result_delivery_time<20 THEN
+   result_delivery_time:=20;
+END IF;
+  NEW.planned_to:=NEW.planned_from + ((result_delivery_time+v_buffer)|| ' minutes')::INTERVAL;
   RETURN NEW;
 END;
-$$ LANGUAGE plpgsql; 
+$$ LANGUAGE plpgsql;  
 
 CREATE TRIGGER trg_haha_sla_control
-BEFORE INSERT UPDATE of courier_id ON haha_orders 
+BEFORE INSERT OR UPDATE of courier_id ON haha_orders 
 FOR EACH ROW
 EXECUTE FUNCTION fn_haha_calculate_sla_deadline();
+
+
+
 
 CREATE OR REPLACE FUNCTION haha_area_number_of_couriers()
 RETURNS TRIGGER AS $$
@@ -163,6 +179,6 @@ RETURN NULL;
 END;
 $$ LANGUAGE plpgsql; 
 CREATE TRIGGER haha_n_couriers_in_area_detect
-AFTER INSERT OR UPDATE OR DELETE ON haha_couriers
+AFTER INSERT OR UPDATE OF area OR DELETE ON haha_couriers
 FOR EACH ROW
 EXECUTE FUNCTION haha_area_number_of_couriers(); 
