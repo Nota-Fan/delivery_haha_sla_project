@@ -48,7 +48,7 @@ CREATE TABLE haha_order_statuses(
     courier_id INT REFERENCES haha_couriers(id),
     status_actual VARCHAR(50) NOT NULL CHECK(status_actual IN ('Новый','В пути', 'Доставлен', 'Отменен')),
     timestop TIMESTAMP DEFAULT CURRENT_TIMESTAMP NOT NULL,
-    cancel_reason  INT REFERENCES haha_cancel_reasons(id)
+    cancel_reason INT REFERENCES haha_cancel_reasons(id)
     );
 
 CREATE OR REPLACE FUNCTION fn_haha_penalty_sla()
@@ -81,6 +81,11 @@ BEGIN
     SET status=NEW.status_actual,
       cancel_reason=NEW.cancel_reason
     WHERE id=New.order_id;
+     IF New.status_actual='Доставлен' THEN
+    UPDATE haha_orders
+     SET delivered_actually_at=New.timestop
+     Where id=New.order_id;
+     END IF;
     RETURN NEW;
 END;
 $$ LANGUAGE plpgsql;
@@ -100,14 +105,18 @@ Declare
    v_traffic NUMERIC(3,2);
    v_number_of_couriers INT;
    v_deficit_couriers NUMERIC(3,2) DEFAULT 1.00;
+   v_courier_area INT;
 BEGIN
   SELECT buffer_minutes, traffic_coefficient, n_couriers_in_area INTO v_buffer, v_traffic, v_number_of_couriers
   FROM haha_areas
   WHERE id = New.area;
   IF NEW.courier_id IS NOT NULL THEN
-     SELECT transport_type into vid_transporta
+     SELECT transport_type, area into vid_transporta,v_courier_area
      FROM haha_couriers
      WHERE id=New.courier_id;
+  IF New.area IS DISTINCT FROM v_courier_area THEN
+  RAISE EXCEPTION 'Район курьера не совпадает с районом заказа!Запись в базу данных отменена, заказ не принят';
+  END IF;
   ELSE 
    vid_transporta:='Пешком';
    END IF;
@@ -182,3 +191,33 @@ CREATE TRIGGER haha_n_couriers_in_area_detect
 AFTER INSERT OR UPDATE OF area OR DELETE ON haha_couriers
 FOR EACH ROW
 EXECUTE FUNCTION haha_area_number_of_couriers(); 
+
+CREATE OR REPLACE FUNCTION fn_haha_validate_status_transition()
+RETURNS TRIGGER AS $$
+Declare
+v_current_status VARCHAR(50);
+BEGIN
+SELECT status INTO v_current_status
+FROM haha_orders
+WHERE id=New.order_id;
+IF v_current_status IN ('Доставлен','Отменен') THEN
+RAISE EXCEPTION 'Заказ уже закрыт(доставлен/отменен), смена статуса запрещена';
+END IF;
+IF (v_current_status='Новый' AND New.status_actual='Доставлен') OR (v_current_status='В пути' AND New.status_actual='Новый') THEN
+RAISE EXCEPTION 'Нарушен порядок назначения статусов заказа';
+END IF;
+IF (v_current_status='В пути' AND New.status_actual='В пути') OR (v_current_status='Доставлен' AND New.status_actual='Доставлен') OR (v_current_status='Отменен' AND New.status_actual='Отменен') THEN
+RAISE EXCEPTION 'Статус заказа был продублирован, запись в базу данных отменена';
+END IF;
+RETURN NEW;
+END;
+$$ LANGUAGE plpgsql;  
+
+CREATE TRIGGER haha_status_validation
+BEFORE INSERT ON haha_order_statuses
+FOR EACH ROW
+EXECUTE FUNCTION fn_haha_validate_status_transition();
+
+
+CREATE INDEX idx_haha_orders_area ON haha_orders(area);
+CREATE INDEX idx_haha_orders_courier_id ON haha_orders(courier_id);
